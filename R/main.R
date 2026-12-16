@@ -812,6 +812,64 @@ simulate_annealing <- function(data,
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
+# Enumerate the possible swaps of whole blocks between batch_a and batch_b for the unequal block size annealing.
+# One or two blocks from batch_a (always including the chosen block) are swapped against one or two blocks from batch_b,
+# where any difference in size can be made up by moving padding samples from the smaller side's batch.
+# Rows are ordered as scenario 1 (single vs single), 2 (single vs two), 3 (two vs single), 4 (two vs two), and within
+# each scenario with batch_a combinations varying slowest, so that a swap sampled by row index is reproducible.
+enumerate_block_swaps <- function(chosen_block_id,
+                                  batch_a_blocks,
+                                  batch_a_block_sizes,
+                                  batch_b_blocks,
+                                  batch_b_block_sizes,
+                                  batch_a_padding,
+                                  batch_b_padding) {
+  chosen_block_idx <- which(batch_a_blocks == chosen_block_id)
+  other_block_idx <- seq_along(batch_a_blocks)[-chosen_block_idx]
+  batch_b_pairs <- if (length(batch_b_blocks) >= 2) utils::combn(length(batch_b_blocks), 2) else matrix(integer(), nrow = 2)
+
+  batch_a_single <- data.frame(id = as.character(chosen_block_id),
+                               id_2 = NA_character_,
+                               size = batch_a_block_sizes[chosen_block_idx])
+  batch_a_two <- data.frame(id = rep(as.character(chosen_block_id), length(other_block_idx)),
+                            id_2 = as.character(batch_a_blocks[other_block_idx]),
+                            size = batch_a_block_sizes[chosen_block_idx] + batch_a_block_sizes[other_block_idx])
+  batch_b_single <- data.frame(id = as.character(batch_b_blocks),
+                               id_2 = NA_character_,
+                               size = batch_b_block_sizes)
+  batch_b_two <- data.frame(id = as.character(batch_b_blocks[batch_b_pairs[1, ]]),
+                            id_2 = as.character(batch_b_blocks[batch_b_pairs[2, ]]),
+                            size = batch_b_block_sizes[batch_b_pairs[1, ]] + batch_b_block_sizes[batch_b_pairs[2, ]])
+
+  # All combinations of one side from each batch whose sizes can be equalised with the available padding
+  match_sides <- function(batch_a_side, batch_b_side) {
+    a_idx <- rep(seq_len(nrow(batch_a_side)), each = nrow(batch_b_side))
+    b_idx <- rep(seq_len(nrow(batch_b_side)), times = nrow(batch_a_side))
+    size_difference <- batch_b_side$size[b_idx] - batch_a_side$size[a_idx]
+    feasible <- size_difference == 0 |
+      (size_difference > 0 & size_difference <= batch_a_padding) |
+      (size_difference < 0 & -size_difference <= batch_b_padding)
+    a_idx <- a_idx[feasible]
+    b_idx <- b_idx[feasible]
+    size_difference <- size_difference[feasible]
+
+    list(batch_a_block_id = batch_a_side$id[a_idx],
+         batch_a_block_id_2 = batch_a_side$id_2[a_idx],
+         batch_b_block_id = batch_b_side$id[b_idx],
+         batch_b_block_id_2 = batch_b_side$id_2[b_idx],
+         total_size = pmax(batch_a_side$size[a_idx], batch_b_side$size[b_idx]),
+         padding_added_to = c("batch_b", "none", "batch_a")[sign(size_difference) + 2],
+         padding_samples_used = abs(size_difference))
+  }
+
+  # Concatenate the scenarios column by column, building a single data.frame (rbind() of large data.frames is slow)
+  list2DF(do.call(Map, c(f = c, list(match_sides(batch_a_single, batch_b_single),
+                                     match_sides(batch_a_single, batch_b_two),
+                                     match_sides(batch_a_two, batch_b_single),
+                                     match_sides(batch_a_two, batch_b_two)))))
+}
+
+## ---------------------------------------------------------------------------------------------------------------------------------
 #' Simulated Annealing Allocation for Unequal Block Sizes (Internal Function)
 #'
 #' This function approximates simulated annealing to extends the standard simulated annealing approach to handle
@@ -994,8 +1052,6 @@ simulate_annealing_for_unequal_block_size <- function(data,
                                  !is.na(current_arrangement[[blocking_variable]]))
       batch_a_block_id <- current_arrangement[[blocking_variable]][sample(batch_a_samples, 1)]
 
-      chosen_block_size <- length(which(current_arrangement[[blocking_variable]] == batch_a_block_id))
-
       # Initialize dataframe to store possible swaps
       possible_swaps <- data.frame(
         batch_a_block_id = character(),
@@ -1037,270 +1093,13 @@ simulate_annealing_for_unequal_block_size <- function(data,
           length(which(current_arrangement[[blocking_variable]] == block_id))
         })
 
-        # Get the index of the chosen block in batch_a
-        chosen_block_idx <- which(batch_a_blocks == batch_a_block_id)
-
-        # SCENARIO 1: Single block from batch_a vs single block from batch_b
-        for (j in 1:length(batch_b_blocks)) {
-          batch_b_block <- batch_b_blocks[j]
-          batch_b_size <- batch_b_block_sizes[j]
-
-          # No padding
-          if (chosen_block_size == batch_b_size) {
-            possible_swaps <- rbind(possible_swaps, data.frame(
-              batch_a_block_id = as.character(batch_a_block_id),
-              batch_a_block_id_2 = NA,
-              batch_b_block_id = as.character(batch_b_block),
-              batch_b_block_id_2 = NA,
-              total_size = chosen_block_size,
-              padding_added_to = "none",
-              padding_samples_used = 0,
-              swap_type = "single_vs_single",
-              stringsAsFactors = FALSE
-            ))
-          }
-
-          # Padding to batch_a
-          if (batch_a_padding > 0) {
-            for (pad_count in 1:batch_a_padding) {
-              if (chosen_block_size + pad_count == batch_b_size) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = NA,
-                  batch_b_block_id = as.character(batch_b_block),
-                  batch_b_block_id_2 = NA,
-                  total_size = chosen_block_size + pad_count,
-                  padding_added_to = "batch_a",
-                  padding_samples_used = pad_count,
-                  swap_type = "single_vs_single",
-                  stringsAsFactors = FALSE
-                ))
-              }
-            }
-          }
-
-          # Padding to batch_b
-          if (batch_b_padding > 0) {
-            for (pad_count in 1:batch_b_padding) {
-              if (chosen_block_size == batch_b_size + pad_count) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = NA,
-                  batch_b_block_id = as.character(batch_b_block),
-                  batch_b_block_id_2 = NA,
-                  total_size = chosen_block_size,
-                  padding_added_to = "batch_b",
-                  padding_samples_used = pad_count,
-                  swap_type = "single_vs_single",
-                  stringsAsFactors = FALSE
-                ))
-              }
-            }
-          }
-        }
-
-        # SCENARIO 2: Single block from batch_a vs two blocks from batch_b
-        if (length(batch_b_blocks) >= 2) {
-          for (j in 1:(length(batch_b_blocks)-1)) {
-            for (k in (j+1):length(batch_b_blocks)) {
-              batch_b_block1 <- batch_b_blocks[j]
-              batch_b_block2 <- batch_b_blocks[k]
-              batch_b_combined_size <- batch_b_block_sizes[j] + batch_b_block_sizes[k]
-
-              # No padding
-              if (chosen_block_size == batch_b_combined_size) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = NA,
-                  batch_b_block_id = as.character(batch_b_block1),
-                  batch_b_block_id_2 = as.character(batch_b_block2),
-                  total_size = chosen_block_size,
-                  padding_added_to = "none",
-                  padding_samples_used = 0,
-                  swap_type = "single_vs_two",
-                  stringsAsFactors = FALSE
-                ))
-              }
-
-              # Padding to batch_a
-              if (batch_a_padding > 0) {
-                for (pad_count in 1:batch_a_padding) {
-                  if (chosen_block_size + pad_count == batch_b_combined_size) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = NA,
-                      batch_b_block_id = as.character(batch_b_block1),
-                      batch_b_block_id_2 = as.character(batch_b_block2),
-                      total_size = chosen_block_size + pad_count,
-                      padding_added_to = "batch_a",
-                      padding_samples_used = pad_count,
-                      swap_type = "single_vs_two",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-
-              # Padding to batch_b
-              if (batch_b_padding > 0) {
-                for (pad_count in 1:batch_b_padding) {
-                  if (chosen_block_size == batch_b_combined_size + pad_count) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = NA,
-                      batch_b_block_id = as.character(batch_b_block1),
-                      batch_b_block_id_2 = as.character(batch_b_block2),
-                      total_size = chosen_block_size,
-                      padding_added_to = "batch_b",
-                      padding_samples_used = pad_count,
-                      swap_type = "single_vs_two",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        # SCENARIO 3: Two blocks from batch_a vs single block from batch_b
-        if (length(batch_a_blocks) >= 2) {
-          for (i in 1:length(batch_a_blocks)) {
-            if (i == chosen_block_idx) next  # Skip the already chosen block
-
-            batch_a_block2 <- batch_a_blocks[i]
-            batch_a_combined_size <- chosen_block_size + batch_a_block_sizes[i]
-
-            for (j in 1:length(batch_b_blocks)) {
-              batch_b_block <- batch_b_blocks[j]
-              batch_b_size <- batch_b_block_sizes[j]
-
-              # No padding
-              if (batch_a_combined_size == batch_b_size) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = as.character(batch_a_block2),
-                  batch_b_block_id = as.character(batch_b_block),
-                  batch_b_block_id_2 = NA,
-                  total_size = batch_a_combined_size,
-                  padding_added_to = "none",
-                  padding_samples_used = 0,
-                  swap_type = "two_vs_single",
-                  stringsAsFactors = FALSE
-                ))
-              }
-
-              # Padding to batch_a
-              if (batch_a_padding > 0) {
-                for (pad_count in 1:batch_a_padding) {
-                  if (batch_a_combined_size + pad_count == batch_b_size) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = as.character(batch_a_block2),
-                      batch_b_block_id = as.character(batch_b_block),
-                      batch_b_block_id_2 = NA,
-                      total_size = batch_a_combined_size + pad_count,
-                      padding_added_to = "batch_a",
-                      padding_samples_used = pad_count,
-                      swap_type = "two_vs_single",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-
-              # Padding to batch_b
-              if (batch_b_padding > 0) {
-                for (pad_count in 1:batch_b_padding) {
-                  if (batch_a_combined_size == batch_b_size + pad_count) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = as.character(batch_a_block2),
-                      batch_b_block_id = as.character(batch_b_block),
-                      batch_b_block_id_2 = NA,
-                      total_size = batch_a_combined_size,
-                      padding_added_to = "batch_b",
-                      padding_samples_used = pad_count,
-                      swap_type = "two_vs_single",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        # SCENARIO 4: Two blocks from batch_a vs two blocks from batch_b
-        if (length(batch_a_blocks) >= 2 && length(batch_b_blocks) >= 2) {
-          for (i in 1:length(batch_a_blocks)) {
-            if (i == chosen_block_idx) next  # Skip the already chosen block
-
-            batch_a_block2 <- batch_a_blocks[i]
-            batch_a_combined_size <- chosen_block_size + batch_a_block_sizes[i]
-
-            for (j in 1:(length(batch_b_blocks)-1)) {
-              for (k in (j+1):length(batch_b_blocks)) {
-                batch_b_block1 <- batch_b_blocks[j]
-                batch_b_block2 <- batch_b_blocks[k]
-                batch_b_combined_size <- batch_b_block_sizes[j] + batch_b_block_sizes[k]
-
-                # No padding
-                if (batch_a_combined_size == batch_b_combined_size) {
-                  possible_swaps <- rbind(possible_swaps, data.frame(
-                    batch_a_block_id = as.character(batch_a_block_id),
-                    batch_a_block_id_2 = as.character(batch_a_block2),
-                    batch_b_block_id = as.character(batch_b_block1),
-                    batch_b_block_id_2 = as.character(batch_b_block2),
-                    total_size = batch_a_combined_size,
-                    padding_added_to = "none",
-                    padding_samples_used = 0,
-                    swap_type = "two_vs_two",
-                    stringsAsFactors = FALSE
-                  ))
-                }
-
-                # Padding to batch_a
-                if (batch_a_padding > 0) {
-                  for (pad_count in 1:batch_a_padding) {
-                    if (batch_a_combined_size + pad_count == batch_b_combined_size) {
-                      possible_swaps <- rbind(possible_swaps, data.frame(
-                        batch_a_block_id = as.character(batch_a_block_id),
-                        batch_a_block_id_2 = as.character(batch_a_block2),
-                        batch_b_block_id = as.character(batch_b_block1),
-                        batch_b_block_id_2 = as.character(batch_b_block2),
-                        total_size = batch_a_combined_size + pad_count,
-                        padding_added_to = "batch_a",
-                        padding_samples_used = pad_count,
-                        swap_type = "two_vs_two",
-                        stringsAsFactors = FALSE
-                      ))
-                    }
-                  }
-                }
-
-                # Padding to batch_b
-                if (batch_b_padding > 0) {
-                  for (pad_count in 1:batch_b_padding) {
-                    if (batch_a_combined_size == batch_b_combined_size + pad_count) {
-                      possible_swaps <- rbind(possible_swaps, data.frame(
-                        batch_a_block_id = as.character(batch_a_block_id),
-                        batch_a_block_id_2 = as.character(batch_a_block2),
-                        batch_b_block_id = as.character(batch_b_block1),
-                        batch_b_block_id_2 = as.character(batch_b_block2),
-                        total_size = batch_a_combined_size,
-                        padding_added_to = "batch_b",
-                        padding_samples_used = pad_count,
-                        swap_type = "two_vs_two",
-                        stringsAsFactors = FALSE
-                      ))
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+        possible_swaps <- enumerate_block_swaps(chosen_block_id = batch_a_block_id,
+                                                batch_a_blocks = batch_a_blocks,
+                                                batch_a_block_sizes = batch_a_block_sizes,
+                                                batch_b_blocks = batch_b_blocks,
+                                                batch_b_block_sizes = batch_b_block_sizes,
+                                                batch_a_padding = batch_a_padding,
+                                                batch_b_padding = batch_b_padding)
       }
 
       # Ensure we swap fewer than half the samples in a batch
