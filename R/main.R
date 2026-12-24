@@ -646,53 +646,6 @@ simulate_annealing <- function(data,
     current_arrangement <- allocate_single_random(data, batch_size)$layout
   } else{
     current_arrangement <- allocate_single_random(data, batch_size, blocking_variable = blocking_variable)$layout
-
-    # block_size = table(current_arrangement[[blocking_variable]])[[1]]
-    #
-    # # count the number of padding samples in each block
-    # n_padding_samples <- current_arrangement %>%
-    #   filter(grepl("padding", sample_id)) %>%
-    #   group_by(batch_allocation) %>%
-    #   summarise(n = n()) %>%
-    #   mutate(m = n %/% block_size)
-    #
-    # # For all batches with padding samples, assign padding samples to a level of "blocking_varaible" if possible
-    # for (batch in n_padding_samples$batch_allocation[n_padding_samples$m > 0]) {
-    #   # Get padding samples for this batch
-    #   padding_samples <- current_arrangement %>%
-    #     filter(batch_allocation == batch,
-    #            grepl("padding", sample_id))
-    #
-    #   # Number of complete blocks we can make
-    #   n_blocks <- nrow(padding_samples) %/% block_size
-    #
-    #   # Randomly assign block numbers to these samples
-    #   if (n_blocks > 0) {
-    #     # Create vector of block assignments
-    #     block_assignments <- paste0("empty_block_", batch, "_", rep(1:n_blocks, each = block_size))
-    #
-    #     # If there are any remaining samples, they keep their original block_id
-    #     if (nrow(padding_samples) > length(block_assignments)) {
-    #       block_assignments <- c(block_assignments,
-    #                              rep(NA, nrow(padding_samples) - length(block_assignments)))
-    #     }
-    #
-    #     # Randomly assign the blocks
-    #     block_assignments <- sample(block_assignments)
-    #     # Replace NA with original block_id
-    #     padding_indices <- which(grepl("padding", current_arrangement$sample_id) &
-    #                                current_arrangement$batch_allocation == batch)
-    #
-    #     # Add the new levels to the factor before assignment
-    #     current_arrangement[[blocking_variable]] <- factor(current_arrangement[[blocking_variable]],
-    #                                            levels = union(levels(current_arrangement[[blocking_variable]]),
-    #                                                           unique(block_assignments[!is.na(block_assignments)])))
-    #
-    #     # assign
-    #     current_arrangement[[blocking_variable]][padding_indices] <- block_assignments
-    #   }
-    # }
-
   }
 
   # covariate data are constant during the optimisation; only batch_allocation changes
