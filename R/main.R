@@ -137,56 +137,133 @@ pad_samples <- function(data, batch_size) {
 
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
-test_covariates = function(layout, blocking_variable = "block_id"){
-  test_results <- data.frame(covariate = character(), p_value = numeric())
+## Statistical primitives
+##
+## Each function takes the values of one covariate for the real (non-padding) samples and their batch allocation, and
+## returns a single statistic. They are shared by test_covariates(), calculate_effect_sizes() and the simulated annealing
+## objective, so that each statistic has a single implementation.
 
-  # test for differences in continuous covariates between batches
+# Kruskal-Wallis p-value for a continuous covariate
+compute_kruskal_p <- function(values, batch) {
+  kruskal.test(values, batch)$p.value
+}
+
+# Fisher's exact test p-value for a categorical covariate
+compute_fisher_p <- function(values, batch) {
+  contingency_table <- table(values, batch)
+  if (sum(rowSums(contingency_table) == 0) > 0) {
+    NA_real_
+  } else {
+    stats::fisher.test(contingency_table, simulate.p.value = TRUE)$p.value
+  }
+}
+
+# eta (square root of eta-squared from a one-way ANOVA) for a continuous covariate
+compute_eta <- function(values, batch) {
+  # Remove NA values for this covariate
+  valid_data <- !is.na(values)
+  if (sum(valid_data) < 3) {
+    return(NA_real_)  # Not enough data
+  }
+  # Calculate eta-squared (proportion of variance explained by batch). Integer covariates are converted to double, as
+  # mean() sums integers differently and the previous pivot_longer() implementation stacked them with double covariates
+  valid_values <- as.double(values[valid_data])
+  ss_total <- sum((valid_values - mean(valid_values))^2)
+  if (ss_total == 0) {
+    return(0)  # Constant covariate - no association possible
+  }
+  fit <- stats::aov(valid_values ~ batch[valid_data])
+  ss_between <- stats::anova(fit)[1, "Sum Sq"]
+  sqrt(ss_between / ss_total)  # Return eta (not eta-squared) to match correlation scale
+}
+
+# Cramer's V for a categorical covariate, with the corrected formula
+# V = sqrt(chi^2 / (n * (min(k, r) - 1)))
+# NOT the buggy Omixer formula: sqrt(chi^2 / (n * min(k, r) - 1))
+compute_cramers_v <- function(values, batch) {
+  contingency_table <- table(values, batch)
+  if (sum(rowSums(contingency_table) == 0) > 0) {
+    return(NA_real_)  # Empty cells in contingency table
+  }
+  k <- nrow(contingency_table)
+  r <- ncol(contingency_table)
+  if (min(k, r) <= 1) {
+    return(0)  # Single-level factor - no association possible
+  }
+  # We only use the chi-squared statistic, not the p-value, so warnings about the p-value approximation can be safely
+  # suppressed
+  chi_stat <- suppressWarnings(stats::chisq.test(contingency_table, correct = FALSE))$statistic
+  n <- sum(contingency_table)
+  sqrt(chi_stat / (n * (min(k, r) - 1)))
+}
+
+## ---------------------------------------------------------------------------------------------------------------------------------
+# Extract the covariate values of the real (non-padding) samples. Only batch_allocation changes during an optimisation,
+# so this is computed once per run, and covariate_metrics() then needs only the batch allocation.
+# Covariates are sorted (C locale) within each type, and factor covariates are recoded to the union of all factor
+# covariate levels in column order, matching the previous pivot_longer() + group_by() implementation so that results
+# (including the random stream consumed by fisher.test(simulate.p.value = TRUE)) are unchanged
+prepare_covariates <- function(layout, blocking_variable) {
+  excluded_vars <- c("batch_allocation", blocking_variable)
+
   continuous_vars <- names(layout)[sapply(layout, is.numeric)]
-  continuous_vars <- continuous_vars[!continuous_vars %in% c("batch_allocation", blocking_variable)]
+  continuous_vars <- sort(continuous_vars[!continuous_vars %in% excluded_vars], method = "radix")
 
-  if(length(continuous_vars) > 0) {
-    test_results_continuous <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(continuous_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(p_value = kruskal.test(value ~ batch)$p.value)
-
-    test_results <- dplyr::bind_rows(test_results, test_results_continuous)
-  }
-
-  # test for differences in categorical covariates between batches
   factor_vars <- names(layout)[sapply(layout, is.factor)]
-  factor_vars <- factor_vars[!factor_vars %in% c("batch_allocation", blocking_variable)]
+  factor_vars <- factor_vars[!factor_vars %in% excluded_vars]
+  factor_levels <- Reduce(union, lapply(layout[factor_vars], levels), character())
+  factor_vars <- sort(factor_vars, method = "radix")
 
-  if(length(factor_vars) > 0) {
-    test_results_factor <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(factor_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(p_value = {
-        contingency_table <- table(droplevels(value), batch)
-        if (sum(rowSums(contingency_table) == 0) > 0) {
-          NA
-        } else {
-          stats::fisher.test(contingency_table, simulate.p.value = TRUE)$p.value
-        }
-      })
+  non_padding_mask <- !grepl("padding", layout$sample_id)
 
-    test_results <- dplyr::bind_rows(test_results, test_results_factor)
+  list(non_padding_mask = non_padding_mask,
+       covariates = c(continuous_vars, factor_vars),
+       continuous_data = lapply(layout[non_padding_mask, continuous_vars, drop = FALSE], identity),
+       factor_data = lapply(layout[non_padding_mask, factor_vars, drop = FALSE], function(values) {
+         # NA is kept as a category only for factors with an explicit NA level (addNA())
+         droplevels(factor(as.character(values), levels = factor_levels,
+                           exclude = if (anyNA(levels(values))) NULL else NA))
+       }))
+}
+
+## ---------------------------------------------------------------------------------------------------------------------------------
+# One balance metric per covariate, in the order of covariate_data$covariates:
+# p-values (Kruskal-Wallis / Fisher's exact) or effect sizes (eta / Cramer's V)
+covariate_metrics <- function(covariate_data, batch_allocation, balance_type) {
+  batch <- batch_allocation[covariate_data$non_padding_mask]
+  if (balance_type == "effect_size") {
+    continuous_metric <- compute_eta
+    factor_metric <- compute_cramers_v
+  } else {
+    continuous_metric <- compute_kruskal_p
+    factor_metric <- compute_fisher_p
   }
+  unname(c(vapply(covariate_data$continuous_data, continuous_metric, numeric(1), batch = batch),
+           vapply(covariate_data$factor_data, factor_metric, numeric(1), batch = batch)))
+}
 
-  # Calculate effect sizes for all covariates
-  effect_results <- calculate_effect_sizes(layout, blocking_variable = blocking_variable)
+## ---------------------------------------------------------------------------------------------------------------------------------
+# Objective for the simulated annealing: the balance score of a batch allocation, using covariate data from
+# prepare_covariates()
+sa_objective <- function(batch_allocation, covariate_data, balance_type, balance_metric) {
+  metrics <- covariate_metrics(covariate_data, batch_allocation, balance_type)
+  if (balance_type == "effect_size") {
+    calculate_balance_score(effect_sizes = metrics,
+                            balance_metric = balance_metric,
+                            balance_type = balance_type)
+  } else {
+    calculate_balance_score(p_values = metrics,
+                            balance_metric = balance_metric,
+                            balance_type = balance_type)
+  }
+}
 
-  # Combine p-values and effect sizes
-  combined_results <- test_results %>%
-    dplyr::left_join(effect_results, by = "covariate")
-
-  return(combined_results)
+## ---------------------------------------------------------------------------------------------------------------------------------
+test_covariates = function(layout, blocking_variable = "block_id"){
+  covariate_data <- prepare_covariates(layout, blocking_variable)
+  data.frame(covariate = covariate_data$covariates,
+             p_value = covariate_metrics(covariate_data, layout$batch_allocation, "p_value"),
+             effect_size = covariate_metrics(covariate_data, layout$batch_allocation, "effect_size"))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -211,78 +288,9 @@ test_covariates = function(layout, blocking_variable = "block_id"){
 #'
 #' @keywords internal
 calculate_effect_sizes <- function(layout, blocking_variable = "block_id") {
-  effect_results <- data.frame(covariate = character(), effect_size = numeric())
-
-  # Continuous covariates - use eta (sqrt of eta-squared from ANOVA)
-  continuous_vars <- names(layout)[sapply(layout, is.numeric)]
-  continuous_vars <- continuous_vars[!continuous_vars %in% c("batch_allocation", blocking_variable)]
-
-  if(length(continuous_vars) > 0) {
-    effect_results_continuous <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(continuous_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(effect_size = {
-        # Remove NA values for this covariate
-        valid_data <- !is.na(value)
-        if (sum(valid_data) < 3) {
-          NA  # Not enough data
-        } else {
-          # Calculate eta-squared (proportion of variance explained by batch)
-          ss_total <- sum((value[valid_data] - mean(value[valid_data]))^2)
-          if (ss_total == 0) {
-            0  # Constant covariate - no association possible
-          } else {
-            fit <- stats::aov(value[valid_data] ~ batch[valid_data])
-            ss_between <- stats::anova(fit)[1, "Sum Sq"]
-            eta_squared <- ss_between / ss_total
-            sqrt(eta_squared)  # Return eta (not eta-squared) to match correlation scale
-          }
-        }
-      })
-
-    effect_results <- dplyr::bind_rows(effect_results, effect_results_continuous)
-  }
-
-  # Categorical covariates - use Cramér's V (with corrected formula)
-  factor_vars <- names(layout)[sapply(layout, is.factor)]
-  factor_vars <- factor_vars[!factor_vars %in% c("batch_allocation", blocking_variable)]
-
-  if(length(factor_vars) > 0) {
-    effect_results_factor <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(factor_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(effect_size = suppressWarnings({
-        contingency_table <- table(droplevels(value), batch)
-        if (sum(rowSums(contingency_table) == 0) > 0) {
-          NA  # Empty cells in contingency table
-        } else {
-          # Calculate Cramér's V with CORRECTED formula
-          # V = sqrt(χ² / (n × (min(k,r) - 1)))
-          # NOT the buggy Omixer formula: sqrt(χ² / (n × min(k,r) - 1))
-          # Note: We only use the chi-squared statistic, not the p-value,
-          # so warnings about p-value approximation can be safely suppressed
-          k <- nrow(contingency_table)
-          r <- ncol(contingency_table)
-          if (min(k, r) <= 1) {
-            0  # Single-level factor - no association possible
-          } else {
-            chi_stat <- stats::chisq.test(contingency_table, correct = FALSE)$statistic
-            n <- sum(contingency_table)
-            sqrt(chi_stat / (n * (min(k, r) - 1)))
-          }
-        }
-      }))
-
-    effect_results <- dplyr::bind_rows(effect_results, effect_results_factor)
-  }
-
-  return(effect_results)
+  covariate_data <- prepare_covariates(layout, blocking_variable)
+  data.frame(covariate = covariate_data$covariates,
+             effect_size = covariate_metrics(covariate_data, layout$batch_allocation, "effect_size"))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -593,8 +601,7 @@ allocate_best_random <- function(data, batch_size, iterations, blocking_variable
   # calculate balance score for each layout
   balance_scores <- sapply(many_layouts, function(x) {
     if (balance_type == "effect_size") {
-      effect_results <- calculate_effect_sizes(x$layout, blocking_variable = blocking_variable)
-      calculate_balance_score(effect_sizes = effect_results$effect_size,
+      calculate_balance_score(effect_sizes = x$results$effect_size,
                              balance_metric = balance_metric,
                              balance_type = balance_type)
     } else {
@@ -631,23 +638,7 @@ simulate_annealing <- function(data,
                                balance_metric = "harmonic_mean",
                                balance_type = "p_value",
                                initial_layout = NULL) {
-  # Step 1: Define the objective function to minimize the sum of p-values
-  objective <- function(layout_inc_data, blocking_variable = blocking_variable) {
-    if (balance_type == "effect_size") {
-      metrics <- calculate_effect_sizes(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(effect_sizes = metrics$effect_size,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    } else {
-      metrics <- test_covariates(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(p_values = metrics$p_value,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    }
-    return(balance_score)
-  }
-
-  # Step 2: simulate annealing
+  # Step 1: simulate annealing
   # inital conditions
   if (!is.null(initial_layout)) {
     current_arrangement <- initial_layout
@@ -655,57 +646,13 @@ simulate_annealing <- function(data,
     current_arrangement <- allocate_single_random(data, batch_size)$layout
   } else{
     current_arrangement <- allocate_single_random(data, batch_size, blocking_variable = blocking_variable)$layout
-
-    # block_size = table(current_arrangement[[blocking_variable]])[[1]]
-    #
-    # # count the number of padding samples in each block
-    # n_padding_samples <- current_arrangement %>%
-    #   filter(grepl("padding", sample_id)) %>%
-    #   group_by(batch_allocation) %>%
-    #   summarise(n = n()) %>%
-    #   mutate(m = n %/% block_size)
-    #
-    # # For all batches with padding samples, assign padding samples to a level of "blocking_varaible" if possible
-    # for (batch in n_padding_samples$batch_allocation[n_padding_samples$m > 0]) {
-    #   # Get padding samples for this batch
-    #   padding_samples <- current_arrangement %>%
-    #     filter(batch_allocation == batch,
-    #            grepl("padding", sample_id))
-    #
-    #   # Number of complete blocks we can make
-    #   n_blocks <- nrow(padding_samples) %/% block_size
-    #
-    #   # Randomly assign block numbers to these samples
-    #   if (n_blocks > 0) {
-    #     # Create vector of block assignments
-    #     block_assignments <- paste0("empty_block_", batch, "_", rep(1:n_blocks, each = block_size))
-    #
-    #     # If there are any remaining samples, they keep their original block_id
-    #     if (nrow(padding_samples) > length(block_assignments)) {
-    #       block_assignments <- c(block_assignments,
-    #                              rep(NA, nrow(padding_samples) - length(block_assignments)))
-    #     }
-    #
-    #     # Randomly assign the blocks
-    #     block_assignments <- sample(block_assignments)
-    #     # Replace NA with original block_id
-    #     padding_indices <- which(grepl("padding", current_arrangement$sample_id) &
-    #                                current_arrangement$batch_allocation == batch)
-    #
-    #     # Add the new levels to the factor before assignment
-    #     current_arrangement[[blocking_variable]] <- factor(current_arrangement[[blocking_variable]],
-    #                                            levels = union(levels(current_arrangement[[blocking_variable]]),
-    #                                                           unique(block_assignments[!is.na(block_assignments)])))
-    #
-    #     # assign
-    #     current_arrangement[[blocking_variable]][padding_indices] <- block_assignments
-    #   }
-    # }
-
   }
 
+  # covariate data are constant during the optimisation; only batch_allocation changes
+  covariate_data <- prepare_covariates(current_arrangement, blocking_variable)
+
   batch_n_needed <- length(levels(current_arrangement$batch_allocation))
-  initial_value <- objective(current_arrangement, blocking_variable = blocking_variable)
+  initial_value <- sa_objective(current_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
 
   current_value <- initial_value
   # define a vectors to store values over time
@@ -762,7 +709,7 @@ simulate_annealing <- function(data,
     }
 
     # Calculate the neighbor's value
-    neighbor_value <- objective(neighbor_arrangement, blocking_variable = blocking_variable)
+    neighbor_value <- sa_objective(neighbor_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
 
     # Calculate the difference in values
     delta_value <- neighbor_value - current_value
@@ -809,6 +756,64 @@ simulate_annealing <- function(data,
               results = optimal_layout_result,
               optimisation_data = optimisation_data))
 
+}
+
+## ---------------------------------------------------------------------------------------------------------------------------------
+# Enumerate the possible swaps of whole blocks between batch_a and batch_b for the unequal block size annealing.
+# One or two blocks from batch_a (always including the chosen block) are swapped against one or two blocks from batch_b,
+# where any difference in size can be made up by moving padding samples from the smaller side's batch.
+# Rows are ordered as scenario 1 (single vs single), 2 (single vs two), 3 (two vs single), 4 (two vs two), and within
+# each scenario with batch_a combinations varying slowest, so that a swap sampled by row index is reproducible.
+enumerate_block_swaps <- function(chosen_block_id,
+                                  batch_a_blocks,
+                                  batch_a_block_sizes,
+                                  batch_b_blocks,
+                                  batch_b_block_sizes,
+                                  batch_a_padding,
+                                  batch_b_padding) {
+  chosen_block_idx <- which(batch_a_blocks == chosen_block_id)
+  other_block_idx <- seq_along(batch_a_blocks)[-chosen_block_idx]
+  batch_b_pairs <- if (length(batch_b_blocks) >= 2) utils::combn(length(batch_b_blocks), 2) else matrix(integer(), nrow = 2)
+
+  batch_a_single <- data.frame(id = as.character(chosen_block_id),
+                               id_2 = NA_character_,
+                               size = batch_a_block_sizes[chosen_block_idx])
+  batch_a_two <- data.frame(id = rep(as.character(chosen_block_id), length(other_block_idx)),
+                            id_2 = as.character(batch_a_blocks[other_block_idx]),
+                            size = batch_a_block_sizes[chosen_block_idx] + batch_a_block_sizes[other_block_idx])
+  batch_b_single <- data.frame(id = as.character(batch_b_blocks),
+                               id_2 = NA_character_,
+                               size = batch_b_block_sizes)
+  batch_b_two <- data.frame(id = as.character(batch_b_blocks[batch_b_pairs[1, ]]),
+                            id_2 = as.character(batch_b_blocks[batch_b_pairs[2, ]]),
+                            size = batch_b_block_sizes[batch_b_pairs[1, ]] + batch_b_block_sizes[batch_b_pairs[2, ]])
+
+  # All combinations of one side from each batch whose sizes can be equalised with the available padding
+  match_sides <- function(batch_a_side, batch_b_side) {
+    a_idx <- rep(seq_len(nrow(batch_a_side)), each = nrow(batch_b_side))
+    b_idx <- rep(seq_len(nrow(batch_b_side)), times = nrow(batch_a_side))
+    size_difference <- batch_b_side$size[b_idx] - batch_a_side$size[a_idx]
+    feasible <- size_difference == 0 |
+      (size_difference > 0 & size_difference <= batch_a_padding) |
+      (size_difference < 0 & -size_difference <= batch_b_padding)
+    a_idx <- a_idx[feasible]
+    b_idx <- b_idx[feasible]
+    size_difference <- size_difference[feasible]
+
+    list(batch_a_block_id = batch_a_side$id[a_idx],
+         batch_a_block_id_2 = batch_a_side$id_2[a_idx],
+         batch_b_block_id = batch_b_side$id[b_idx],
+         batch_b_block_id_2 = batch_b_side$id_2[b_idx],
+         total_size = pmax(batch_a_side$size[a_idx], batch_b_side$size[b_idx]),
+         padding_added_to = c("batch_b", "none", "batch_a")[sign(size_difference) + 2],
+         padding_samples_used = abs(size_difference))
+  }
+
+  # Concatenate the scenarios column by column, building a single data.frame (rbind() of large data.frames is slow)
+  list2DF(do.call(Map, c(f = c, list(match_sides(batch_a_single, batch_b_single),
+                                     match_sides(batch_a_single, batch_b_two),
+                                     match_sides(batch_a_two, batch_b_single),
+                                     match_sides(batch_a_two, batch_b_two)))))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -877,23 +882,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
                                                       balance_type = "p_value",
                                                       initial_layout = NULL) {
 
-  # Step 1: Define the objective function to minimize the sum of p-values
-  objective <- function(layout_inc_data, blocking_variable = blocking_variable) {
-    if (balance_type == "effect_size") {
-      metrics <- calculate_effect_sizes(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(effect_sizes = metrics$effect_size,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    } else {
-      metrics <- test_covariates(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(p_values = metrics$p_value,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    }
-    return(balance_score)
-  }
-
-  # Step 2: Initial conditions
+  # Step 1: Initial conditions
   if (!is.null(initial_layout)) {
     current_arrangement <- initial_layout
   } else if(is.na(blocking_variable)){
@@ -902,7 +891,10 @@ simulate_annealing_for_unequal_block_size <- function(data,
     current_arrangement <- allocate_single_random(data, batch_size, blocking_variable = blocking_variable)$layout
   }
 
-  initial_value <- objective(current_arrangement, blocking_variable = blocking_variable)
+  # Covariate data are constant during the optimisation; only batch_allocation changes
+  covariate_data <- prepare_covariates(current_arrangement, blocking_variable)
+
+  initial_value <- sa_objective(current_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
   current_value <- initial_value
 
   # Enhanced optimisation data tracking for experimental version
@@ -933,7 +925,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
 
   n_batches <- length(levels(current_arrangement$batch_allocation))
 
-  # Step 3: Simulated annealing
+  # Step 2: Simulated annealing
   for (iteration in 1:iterations) {
     # Store current values, to show progress over time
     optimisation_data$iteration[iteration] <- iteration
@@ -994,8 +986,6 @@ simulate_annealing_for_unequal_block_size <- function(data,
                                  !is.na(current_arrangement[[blocking_variable]]))
       batch_a_block_id <- current_arrangement[[blocking_variable]][sample(batch_a_samples, 1)]
 
-      chosen_block_size <- length(which(current_arrangement[[blocking_variable]] == batch_a_block_id))
-
       # Initialize dataframe to store possible swaps
       possible_swaps <- data.frame(
         batch_a_block_id = character(),
@@ -1037,270 +1027,13 @@ simulate_annealing_for_unequal_block_size <- function(data,
           length(which(current_arrangement[[blocking_variable]] == block_id))
         })
 
-        # Get the index of the chosen block in batch_a
-        chosen_block_idx <- which(batch_a_blocks == batch_a_block_id)
-
-        # SCENARIO 1: Single block from batch_a vs single block from batch_b
-        for (j in 1:length(batch_b_blocks)) {
-          batch_b_block <- batch_b_blocks[j]
-          batch_b_size <- batch_b_block_sizes[j]
-
-          # No padding
-          if (chosen_block_size == batch_b_size) {
-            possible_swaps <- rbind(possible_swaps, data.frame(
-              batch_a_block_id = as.character(batch_a_block_id),
-              batch_a_block_id_2 = NA,
-              batch_b_block_id = as.character(batch_b_block),
-              batch_b_block_id_2 = NA,
-              total_size = chosen_block_size,
-              padding_added_to = "none",
-              padding_samples_used = 0,
-              swap_type = "single_vs_single",
-              stringsAsFactors = FALSE
-            ))
-          }
-
-          # Padding to batch_a
-          if (batch_a_padding > 0) {
-            for (pad_count in 1:batch_a_padding) {
-              if (chosen_block_size + pad_count == batch_b_size) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = NA,
-                  batch_b_block_id = as.character(batch_b_block),
-                  batch_b_block_id_2 = NA,
-                  total_size = chosen_block_size + pad_count,
-                  padding_added_to = "batch_a",
-                  padding_samples_used = pad_count,
-                  swap_type = "single_vs_single",
-                  stringsAsFactors = FALSE
-                ))
-              }
-            }
-          }
-
-          # Padding to batch_b
-          if (batch_b_padding > 0) {
-            for (pad_count in 1:batch_b_padding) {
-              if (chosen_block_size == batch_b_size + pad_count) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = NA,
-                  batch_b_block_id = as.character(batch_b_block),
-                  batch_b_block_id_2 = NA,
-                  total_size = chosen_block_size,
-                  padding_added_to = "batch_b",
-                  padding_samples_used = pad_count,
-                  swap_type = "single_vs_single",
-                  stringsAsFactors = FALSE
-                ))
-              }
-            }
-          }
-        }
-
-        # SCENARIO 2: Single block from batch_a vs two blocks from batch_b
-        if (length(batch_b_blocks) >= 2) {
-          for (j in 1:(length(batch_b_blocks)-1)) {
-            for (k in (j+1):length(batch_b_blocks)) {
-              batch_b_block1 <- batch_b_blocks[j]
-              batch_b_block2 <- batch_b_blocks[k]
-              batch_b_combined_size <- batch_b_block_sizes[j] + batch_b_block_sizes[k]
-
-              # No padding
-              if (chosen_block_size == batch_b_combined_size) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = NA,
-                  batch_b_block_id = as.character(batch_b_block1),
-                  batch_b_block_id_2 = as.character(batch_b_block2),
-                  total_size = chosen_block_size,
-                  padding_added_to = "none",
-                  padding_samples_used = 0,
-                  swap_type = "single_vs_two",
-                  stringsAsFactors = FALSE
-                ))
-              }
-
-              # Padding to batch_a
-              if (batch_a_padding > 0) {
-                for (pad_count in 1:batch_a_padding) {
-                  if (chosen_block_size + pad_count == batch_b_combined_size) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = NA,
-                      batch_b_block_id = as.character(batch_b_block1),
-                      batch_b_block_id_2 = as.character(batch_b_block2),
-                      total_size = chosen_block_size + pad_count,
-                      padding_added_to = "batch_a",
-                      padding_samples_used = pad_count,
-                      swap_type = "single_vs_two",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-
-              # Padding to batch_b
-              if (batch_b_padding > 0) {
-                for (pad_count in 1:batch_b_padding) {
-                  if (chosen_block_size == batch_b_combined_size + pad_count) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = NA,
-                      batch_b_block_id = as.character(batch_b_block1),
-                      batch_b_block_id_2 = as.character(batch_b_block2),
-                      total_size = chosen_block_size,
-                      padding_added_to = "batch_b",
-                      padding_samples_used = pad_count,
-                      swap_type = "single_vs_two",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        # SCENARIO 3: Two blocks from batch_a vs single block from batch_b
-        if (length(batch_a_blocks) >= 2) {
-          for (i in 1:length(batch_a_blocks)) {
-            if (i == chosen_block_idx) next  # Skip the already chosen block
-
-            batch_a_block2 <- batch_a_blocks[i]
-            batch_a_combined_size <- chosen_block_size + batch_a_block_sizes[i]
-
-            for (j in 1:length(batch_b_blocks)) {
-              batch_b_block <- batch_b_blocks[j]
-              batch_b_size <- batch_b_block_sizes[j]
-
-              # No padding
-              if (batch_a_combined_size == batch_b_size) {
-                possible_swaps <- rbind(possible_swaps, data.frame(
-                  batch_a_block_id = as.character(batch_a_block_id),
-                  batch_a_block_id_2 = as.character(batch_a_block2),
-                  batch_b_block_id = as.character(batch_b_block),
-                  batch_b_block_id_2 = NA,
-                  total_size = batch_a_combined_size,
-                  padding_added_to = "none",
-                  padding_samples_used = 0,
-                  swap_type = "two_vs_single",
-                  stringsAsFactors = FALSE
-                ))
-              }
-
-              # Padding to batch_a
-              if (batch_a_padding > 0) {
-                for (pad_count in 1:batch_a_padding) {
-                  if (batch_a_combined_size + pad_count == batch_b_size) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = as.character(batch_a_block2),
-                      batch_b_block_id = as.character(batch_b_block),
-                      batch_b_block_id_2 = NA,
-                      total_size = batch_a_combined_size + pad_count,
-                      padding_added_to = "batch_a",
-                      padding_samples_used = pad_count,
-                      swap_type = "two_vs_single",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-
-              # Padding to batch_b
-              if (batch_b_padding > 0) {
-                for (pad_count in 1:batch_b_padding) {
-                  if (batch_a_combined_size == batch_b_size + pad_count) {
-                    possible_swaps <- rbind(possible_swaps, data.frame(
-                      batch_a_block_id = as.character(batch_a_block_id),
-                      batch_a_block_id_2 = as.character(batch_a_block2),
-                      batch_b_block_id = as.character(batch_b_block),
-                      batch_b_block_id_2 = NA,
-                      total_size = batch_a_combined_size,
-                      padding_added_to = "batch_b",
-                      padding_samples_used = pad_count,
-                      swap_type = "two_vs_single",
-                      stringsAsFactors = FALSE
-                    ))
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        # SCENARIO 4: Two blocks from batch_a vs two blocks from batch_b
-        if (length(batch_a_blocks) >= 2 && length(batch_b_blocks) >= 2) {
-          for (i in 1:length(batch_a_blocks)) {
-            if (i == chosen_block_idx) next  # Skip the already chosen block
-
-            batch_a_block2 <- batch_a_blocks[i]
-            batch_a_combined_size <- chosen_block_size + batch_a_block_sizes[i]
-
-            for (j in 1:(length(batch_b_blocks)-1)) {
-              for (k in (j+1):length(batch_b_blocks)) {
-                batch_b_block1 <- batch_b_blocks[j]
-                batch_b_block2 <- batch_b_blocks[k]
-                batch_b_combined_size <- batch_b_block_sizes[j] + batch_b_block_sizes[k]
-
-                # No padding
-                if (batch_a_combined_size == batch_b_combined_size) {
-                  possible_swaps <- rbind(possible_swaps, data.frame(
-                    batch_a_block_id = as.character(batch_a_block_id),
-                    batch_a_block_id_2 = as.character(batch_a_block2),
-                    batch_b_block_id = as.character(batch_b_block1),
-                    batch_b_block_id_2 = as.character(batch_b_block2),
-                    total_size = batch_a_combined_size,
-                    padding_added_to = "none",
-                    padding_samples_used = 0,
-                    swap_type = "two_vs_two",
-                    stringsAsFactors = FALSE
-                  ))
-                }
-
-                # Padding to batch_a
-                if (batch_a_padding > 0) {
-                  for (pad_count in 1:batch_a_padding) {
-                    if (batch_a_combined_size + pad_count == batch_b_combined_size) {
-                      possible_swaps <- rbind(possible_swaps, data.frame(
-                        batch_a_block_id = as.character(batch_a_block_id),
-                        batch_a_block_id_2 = as.character(batch_a_block2),
-                        batch_b_block_id = as.character(batch_b_block1),
-                        batch_b_block_id_2 = as.character(batch_b_block2),
-                        total_size = batch_a_combined_size + pad_count,
-                        padding_added_to = "batch_a",
-                        padding_samples_used = pad_count,
-                        swap_type = "two_vs_two",
-                        stringsAsFactors = FALSE
-                      ))
-                    }
-                  }
-                }
-
-                # Padding to batch_b
-                if (batch_b_padding > 0) {
-                  for (pad_count in 1:batch_b_padding) {
-                    if (batch_a_combined_size == batch_b_combined_size + pad_count) {
-                      possible_swaps <- rbind(possible_swaps, data.frame(
-                        batch_a_block_id = as.character(batch_a_block_id),
-                        batch_a_block_id_2 = as.character(batch_a_block2),
-                        batch_b_block_id = as.character(batch_b_block1),
-                        batch_b_block_id_2 = as.character(batch_b_block2),
-                        total_size = batch_a_combined_size,
-                        padding_added_to = "batch_b",
-                        padding_samples_used = pad_count,
-                        swap_type = "two_vs_two",
-                        stringsAsFactors = FALSE
-                      ))
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+        possible_swaps <- enumerate_block_swaps(chosen_block_id = batch_a_block_id,
+                                                batch_a_blocks = batch_a_blocks,
+                                                batch_a_block_sizes = batch_a_block_sizes,
+                                                batch_b_blocks = batch_b_blocks,
+                                                batch_b_block_sizes = batch_b_block_sizes,
+                                                batch_a_padding = batch_a_padding,
+                                                batch_b_padding = batch_b_padding)
       }
 
       # Ensure we swap fewer than half the samples in a batch
@@ -1377,7 +1110,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
     }
 
     # Calculate the neighbor's value
-    neighbor_value <- objective(neighbor_arrangement, blocking_variable = blocking_variable)
+    neighbor_value <- sa_objective(neighbor_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
 
     # Calculate the difference in values
     delta_value <- neighbor_value - current_value
@@ -1432,7 +1165,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
 #' @param data A `data.frame` containing the dataset to be processed.
 #' @param id_column A string specifying the column name in `data` that contains the sample IDs. The default is "sample_id".
 #' @param method A string specifying the allocation method to be used. Valid options are "random", "best_random", and "simulated_annealing". The default is "simulated_annealing".
-#' @param covariates A character vector listing the names of the covariate columns in `data` that should be considered during allocation.
+#' @param covariates A character vector listing the names of the covariate columns in `data` that should be considered during allocation. Numeric (double or integer) columns are treated as continuous; factor and logical columns are treated as categorical, including ordered factors, whose level order is ignored. Columns of other types, such as character, are not used in the balance calculation. See Details.
 #' @param blocking_variable An optional string specifying the name of the column to be used as a blocking variable. If not provided or `NA`, blocking is not applied.
 #' @param batch_size An integer specifying the size of each batch.
 #' @param iterations An integer specifying the number of iterations to run for the "best_random" or "simulated_annealing" methods. The default is 1000.
@@ -1477,6 +1210,27 @@ simulate_annealing_for_unequal_block_size <- function(data,
 #'
 #' @details
 #' The function first checks the validity of the specified method and parameters, then preprocesses the data according to the specified covariates and blocking variable. It applies the specified allocation method to assign samples to batches, aiming to balance the distribution of covariates and, if applicable, blocking levels across batches.
+#'
+#' \strong{Covariate types.} Each covariate is treated according to its column type:
+#' \itemize{
+#'   \item Numeric (double or integer): continuous. Balance is measured with the
+#'         Kruskal-Wallis test (\code{balance_type = "p_value"}) or eta
+#'         (\code{balance_type = "effect_size"}).
+#'   \item Factor or logical: categorical. Balance is measured with Fisher's exact
+#'         test or Cramer's V. Logical columns are converted to factors.
+#'   \item Ordered factor: categorical, exactly as an unordered factor. The order of
+#'         the levels is ignored, so balance reflects any difference in the
+#'         distribution of levels between batches, not specifically a shift towards
+#'         higher or lower levels. Converting an ordered factor to integer codes
+#'         (e.g. \code{as.integer(x)}) makes it a continuous covariate instead: the
+#'         Kruskal-Wallis test uses only the order of the codes, while eta treats
+#'         the levels as equally spaced.
+#'   \item Other types, such as character: not used in the balance calculation.
+#'         Converting them to factors makes them categorical covariates.
+#' }
+#' Missing values (\code{NA}) are excluded from the calculation for each covariate.
+#' For a factor with an explicit \code{NA} level (e.g. created with
+#' \code{addNA()}), \code{NA} is instead treated as a category.
 #'
 #' @examples
 #' # Allocate samples using simulated annealing without blocking
@@ -1633,11 +1387,10 @@ allocate_samples <- function(data,
 
   # print a summary of the provided data, to facilitate the user checking they have specified everything as expected
   for (covariate in covariates) {
-    covariate_class <- class(data[[covariate]])
-
-    if (covariate_class == "numeric" || covariate_class == "integer") {
+    # is.numeric() and is.factor() rather than class(), which has length 2 for ordered factors
+    if (is.numeric(data[[covariate]])) {
       cat("Covariate:", covariate, "- continuous\n")
-    } else if (covariate_class == "factor") {
+    } else if (is.factor(data[[covariate]])) {
       cat("Covariate:", covariate, "- categorical\n")
     }
   }
