@@ -46,7 +46,11 @@ allocate_samples(
 - covariates:
 
   A character vector listing the names of the covariate columns in
-  `data` that should be considered during allocation.
+  `data` that should be considered during allocation. Numeric (double or
+  integer) columns are treated as continuous; factor and logical columns
+  are treated as categorical, including ordered factors, whose level
+  order is ignored. Columns of other types, such as character, are not
+  used in the balance calculation. See Details.
 
 - blocking_variable:
 
@@ -150,6 +154,32 @@ parameters, then preprocesses the data according to the specified
 covariates and blocking variable. It applies the specified allocation
 method to assign samples to batches, aiming to balance the distribution
 of covariates and, if applicable, blocking levels across batches.
+
+**Covariate types.** Each covariate is treated according to its column
+type:
+
+- Numeric (double or integer): continuous. Balance is measured with the
+  Kruskal-Wallis test (`balance_type = "p_value"`) or eta
+  (`balance_type = "effect_size"`).
+
+- Factor or logical: categorical. Balance is measured with Fisher's
+  exact test or Cramer's V. Logical columns are converted to factors.
+
+- Ordered factor: categorical, exactly as an unordered factor. The order
+  of the levels is ignored, so balance reflects any difference in the
+  distribution of levels between batches, not specifically a shift
+  towards higher or lower levels. Converting an ordered factor to
+  integer codes (e.g. `as.integer(x)`) makes it a continuous covariate
+  instead: the Kruskal-Wallis test uses only the order of the codes,
+  while eta treats the levels as equally spaced.
+
+- Other types, such as character: not used in the balance calculation.
+  Converting them to factors makes them categorical covariates.
+
+Missing values (`NA`) are excluded from the calculation for each
+covariate. For a factor with an explicit `NA` level (e.g. created with
+[`addNA()`](https://rdrr.io/r/base/factor.html)), `NA` is instead
+treated as a category.
 
 ## Examples
 
