@@ -137,59 +137,133 @@ pad_samples <- function(data, batch_size) {
 
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
-# Identify the covariates to test and the real (non-padding) samples to test them on.
-# Covariates are returned sorted (C locale) within each type, and factor covariates are recoded to the union of all
-# factor covariate levels in column order, matching the previous pivot_longer() + group_by() implementation so that
-# results (including the random stream consumed by fisher.test(simulate.p.value = TRUE)) are unchanged
+## Statistical primitives
+##
+## Each function takes the values of one covariate for the real (non-padding) samples and their batch allocation, and
+## returns a single statistic. They are shared by test_covariates(), calculate_effect_sizes() and the simulated annealing
+## objective, so that each statistic has a single implementation.
+
+# Kruskal-Wallis p-value for a continuous covariate
+compute_kruskal_p <- function(values, batch) {
+  kruskal.test(values, batch)$p.value
+}
+
+# Fisher's exact test p-value for a categorical covariate
+compute_fisher_p <- function(values, batch) {
+  contingency_table <- table(values, batch)
+  if (sum(rowSums(contingency_table) == 0) > 0) {
+    NA_real_
+  } else {
+    stats::fisher.test(contingency_table, simulate.p.value = TRUE)$p.value
+  }
+}
+
+# eta (square root of eta-squared from a one-way ANOVA) for a continuous covariate
+compute_eta <- function(values, batch) {
+  # Remove NA values for this covariate
+  valid_data <- !is.na(values)
+  if (sum(valid_data) < 3) {
+    return(NA_real_)  # Not enough data
+  }
+  # Calculate eta-squared (proportion of variance explained by batch). Integer covariates are converted to double, as
+  # mean() sums integers differently and the previous pivot_longer() implementation stacked them with double covariates
+  valid_values <- as.double(values[valid_data])
+  ss_total <- sum((valid_values - mean(valid_values))^2)
+  if (ss_total == 0) {
+    return(0)  # Constant covariate - no association possible
+  }
+  fit <- stats::aov(valid_values ~ batch[valid_data])
+  ss_between <- stats::anova(fit)[1, "Sum Sq"]
+  sqrt(ss_between / ss_total)  # Return eta (not eta-squared) to match correlation scale
+}
+
+# Cramer's V for a categorical covariate, with the corrected formula
+# V = sqrt(chi^2 / (n * (min(k, r) - 1)))
+# NOT the buggy Omixer formula: sqrt(chi^2 / (n * min(k, r) - 1))
+compute_cramers_v <- function(values, batch) {
+  contingency_table <- table(values, batch)
+  if (sum(rowSums(contingency_table) == 0) > 0) {
+    return(NA_real_)  # Empty cells in contingency table
+  }
+  k <- nrow(contingency_table)
+  r <- ncol(contingency_table)
+  if (min(k, r) <= 1) {
+    return(0)  # Single-level factor - no association possible
+  }
+  # We only use the chi-squared statistic, not the p-value, so warnings about the p-value approximation can be safely
+  # suppressed
+  chi_stat <- suppressWarnings(stats::chisq.test(contingency_table, correct = FALSE))$statistic
+  n <- sum(contingency_table)
+  sqrt(chi_stat / (n * (min(k, r) - 1)))
+}
+
+## ---------------------------------------------------------------------------------------------------------------------------------
+# Extract the covariate values of the real (non-padding) samples. Only batch_allocation changes during an optimisation,
+# so this is computed once per run, and covariate_metrics() then needs only the batch allocation.
+# Covariates are sorted (C locale) within each type, and factor covariates are recoded to the union of all factor
+# covariate levels in column order, matching the previous pivot_longer() + group_by() implementation so that results
+# (including the random stream consumed by fisher.test(simulate.p.value = TRUE)) are unchanged
 prepare_covariates <- function(layout, blocking_variable) {
   excluded_vars <- c("batch_allocation", blocking_variable)
 
   continuous_vars <- names(layout)[sapply(layout, is.numeric)]
-  continuous_vars <- continuous_vars[!continuous_vars %in% excluded_vars]
+  continuous_vars <- sort(continuous_vars[!continuous_vars %in% excluded_vars], method = "radix")
 
   factor_vars <- names(layout)[sapply(layout, is.factor)]
   factor_vars <- factor_vars[!factor_vars %in% excluded_vars]
   factor_levels <- Reduce(union, lapply(layout[factor_vars], levels), character())
+  factor_vars <- sort(factor_vars, method = "radix")
 
-  real_samples <- layout[!grepl("padding", layout$sample_id), ]
-  real_samples[factor_vars] <- lapply(real_samples[factor_vars], function(values) {
-    # NA is kept as a category only for factors with an explicit NA level (addNA())
-    droplevels(factor(as.character(values), levels = factor_levels,
-                      exclude = if (anyNA(levels(values))) NULL else NA))
-  })
+  non_padding_mask <- !grepl("padding", layout$sample_id)
 
-  list(real_samples = real_samples,
-       continuous_vars = sort(continuous_vars, method = "radix"),
-       factor_vars = sort(factor_vars, method = "radix"))
+  list(non_padding_mask = non_padding_mask,
+       covariates = c(continuous_vars, factor_vars),
+       continuous_data = lapply(layout[non_padding_mask, continuous_vars, drop = FALSE], identity),
+       factor_data = lapply(layout[non_padding_mask, factor_vars, drop = FALSE], function(values) {
+         # NA is kept as a category only for factors with an explicit NA level (addNA())
+         droplevels(factor(as.character(values), levels = factor_levels,
+                           exclude = if (anyNA(levels(values))) NULL else NA))
+       }))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
-# P-values for differences in each covariate between batches (Kruskal-Wallis for continuous, Fisher's exact for factors)
-calculate_p_values <- function(layout, blocking_variable = "block_id") {
-  covariate_data <- prepare_covariates(layout, blocking_variable)
-  batch <- covariate_data$real_samples$batch_allocation
+# One balance metric per covariate, in the order of covariate_data$covariates:
+# p-values (Kruskal-Wallis / Fisher's exact) or effect sizes (eta / Cramer's V)
+covariate_metrics <- function(covariate_data, batch_allocation, balance_type) {
+  batch <- batch_allocation[covariate_data$non_padding_mask]
+  if (balance_type == "effect_size") {
+    continuous_metric <- compute_eta
+    factor_metric <- compute_cramers_v
+  } else {
+    continuous_metric <- compute_kruskal_p
+    factor_metric <- compute_fisher_p
+  }
+  unname(c(vapply(covariate_data$continuous_data, continuous_metric, numeric(1), batch = batch),
+           vapply(covariate_data$factor_data, factor_metric, numeric(1), batch = batch)))
+}
 
-  continuous_p_values <- vapply(covariate_data$continuous_vars, function(covariate) {
-    kruskal.test(covariate_data$real_samples[[covariate]], batch)$p.value
-  }, numeric(1))
-
-  factor_p_values <- vapply(covariate_data$factor_vars, function(covariate) {
-    contingency_table <- table(covariate_data$real_samples[[covariate]], batch)
-    if (sum(rowSums(contingency_table) == 0) > 0) {
-      NA_real_
-    } else {
-      stats::fisher.test(contingency_table, simulate.p.value = TRUE)$p.value
-    }
-  }, numeric(1))
-
-  data.frame(covariate = c(covariate_data$continuous_vars, covariate_data$factor_vars),
-             p_value = unname(c(continuous_p_values, factor_p_values)))
+## ---------------------------------------------------------------------------------------------------------------------------------
+# Objective for the simulated annealing: the balance score of a batch allocation, using covariate data from
+# prepare_covariates()
+sa_objective <- function(batch_allocation, covariate_data, balance_type, balance_metric) {
+  metrics <- covariate_metrics(covariate_data, batch_allocation, balance_type)
+  if (balance_type == "effect_size") {
+    calculate_balance_score(effect_sizes = metrics,
+                            balance_metric = balance_metric,
+                            balance_type = balance_type)
+  } else {
+    calculate_balance_score(p_values = metrics,
+                            balance_metric = balance_metric,
+                            balance_type = balance_type)
+  }
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
 test_covariates = function(layout, blocking_variable = "block_id"){
-  calculate_p_values(layout, blocking_variable = blocking_variable) %>%
-    dplyr::left_join(calculate_effect_sizes(layout, blocking_variable = blocking_variable), by = "covariate")
+  covariate_data <- prepare_covariates(layout, blocking_variable)
+  data.frame(covariate = covariate_data$covariates,
+             p_value = covariate_metrics(covariate_data, layout$batch_allocation, "p_value"),
+             effect_size = covariate_metrics(covariate_data, layout$batch_allocation, "effect_size"))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -215,55 +289,8 @@ test_covariates = function(layout, blocking_variable = "block_id"){
 #' @keywords internal
 calculate_effect_sizes <- function(layout, blocking_variable = "block_id") {
   covariate_data <- prepare_covariates(layout, blocking_variable)
-  batch <- covariate_data$real_samples$batch_allocation
-
-  # Continuous covariates - use eta (sqrt of eta-squared from ANOVA)
-  continuous_effect_sizes <- vapply(covariate_data$continuous_vars, function(covariate) {
-    value <- covariate_data$real_samples[[covariate]]
-    # Remove NA values for this covariate
-    valid_data <- !is.na(value)
-    if (sum(valid_data) < 3) {
-      NA_real_  # Not enough data
-    } else {
-      # Calculate eta-squared (proportion of variance explained by batch). Integer covariates are converted to double,
-      # as mean() sums integers differently and pivot_longer() previously stacked them with double covariates
-      valid_values <- as.double(value[valid_data])
-      ss_total <- sum((valid_values - mean(valid_values))^2)
-      if (ss_total == 0) {
-        0  # Constant covariate - no association possible
-      } else {
-        fit <- stats::aov(valid_values ~ batch[valid_data])
-        ss_between <- stats::anova(fit)[1, "Sum Sq"]
-        sqrt(ss_between / ss_total)  # Return eta (not eta-squared) to match correlation scale
-      }
-    }
-  }, numeric(1))
-
-  # Categorical covariates - use Cramér's V (with corrected formula)
-  factor_effect_sizes <- vapply(covariate_data$factor_vars, function(covariate) {
-    contingency_table <- table(covariate_data$real_samples[[covariate]], batch)
-    if (sum(rowSums(contingency_table) == 0) > 0) {
-      NA_real_  # Empty cells in contingency table
-    } else {
-      # Calculate Cramér's V with CORRECTED formula
-      # V = sqrt(χ² / (n × (min(k,r) - 1)))
-      # NOT the buggy Omixer formula: sqrt(χ² / (n × min(k,r) - 1))
-      k <- nrow(contingency_table)
-      r <- ncol(contingency_table)
-      if (min(k, r) <= 1) {
-        0  # Single-level factor - no association possible
-      } else {
-        # We only use the chi-squared statistic, not the p-value, so warnings about the p-value approximation can be
-        # safely suppressed
-        chi_stat <- suppressWarnings(stats::chisq.test(contingency_table, correct = FALSE))$statistic
-        n <- sum(contingency_table)
-        sqrt(chi_stat / (n * (min(k, r) - 1)))
-      }
-    }
-  }, numeric(1))
-
-  data.frame(covariate = c(covariate_data$continuous_vars, covariate_data$factor_vars),
-             effect_size = unname(c(continuous_effect_sizes, factor_effect_sizes)))
+  data.frame(covariate = covariate_data$covariates,
+             effect_size = covariate_metrics(covariate_data, layout$batch_allocation, "effect_size"))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -574,8 +601,7 @@ allocate_best_random <- function(data, batch_size, iterations, blocking_variable
   # calculate balance score for each layout
   balance_scores <- sapply(many_layouts, function(x) {
     if (balance_type == "effect_size") {
-      effect_results <- calculate_effect_sizes(x$layout, blocking_variable = blocking_variable)
-      calculate_balance_score(effect_sizes = effect_results$effect_size,
+      calculate_balance_score(effect_sizes = x$results$effect_size,
                              balance_metric = balance_metric,
                              balance_type = balance_type)
     } else {
@@ -612,23 +638,7 @@ simulate_annealing <- function(data,
                                balance_metric = "harmonic_mean",
                                balance_type = "p_value",
                                initial_layout = NULL) {
-  # Step 1: Define the objective function to minimize the sum of p-values
-  objective <- function(layout_inc_data, blocking_variable = blocking_variable) {
-    if (balance_type == "effect_size") {
-      metrics <- calculate_effect_sizes(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(effect_sizes = metrics$effect_size,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    } else {
-      metrics <- calculate_p_values(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(p_values = metrics$p_value,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    }
-    return(balance_score)
-  }
-
-  # Step 2: simulate annealing
+  # Step 1: simulate annealing
   # inital conditions
   if (!is.null(initial_layout)) {
     current_arrangement <- initial_layout
@@ -685,8 +695,11 @@ simulate_annealing <- function(data,
 
   }
 
+  # covariate data are constant during the optimisation; only batch_allocation changes
+  covariate_data <- prepare_covariates(current_arrangement, blocking_variable)
+
   batch_n_needed <- length(levels(current_arrangement$batch_allocation))
-  initial_value <- objective(current_arrangement, blocking_variable = blocking_variable)
+  initial_value <- sa_objective(current_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
 
   current_value <- initial_value
   # define a vectors to store values over time
@@ -743,7 +756,7 @@ simulate_annealing <- function(data,
     }
 
     # Calculate the neighbor's value
-    neighbor_value <- objective(neighbor_arrangement, blocking_variable = blocking_variable)
+    neighbor_value <- sa_objective(neighbor_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
 
     # Calculate the difference in values
     delta_value <- neighbor_value - current_value
@@ -916,23 +929,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
                                                       balance_type = "p_value",
                                                       initial_layout = NULL) {
 
-  # Step 1: Define the objective function to minimize the sum of p-values
-  objective <- function(layout_inc_data, blocking_variable = blocking_variable) {
-    if (balance_type == "effect_size") {
-      metrics <- calculate_effect_sizes(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(effect_sizes = metrics$effect_size,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    } else {
-      metrics <- calculate_p_values(layout_inc_data, blocking_variable = blocking_variable)
-      balance_score <- calculate_balance_score(p_values = metrics$p_value,
-                                               balance_metric = balance_metric,
-                                               balance_type = balance_type)
-    }
-    return(balance_score)
-  }
-
-  # Step 2: Initial conditions
+  # Step 1: Initial conditions
   if (!is.null(initial_layout)) {
     current_arrangement <- initial_layout
   } else if(is.na(blocking_variable)){
@@ -941,7 +938,10 @@ simulate_annealing_for_unequal_block_size <- function(data,
     current_arrangement <- allocate_single_random(data, batch_size, blocking_variable = blocking_variable)$layout
   }
 
-  initial_value <- objective(current_arrangement, blocking_variable = blocking_variable)
+  # Covariate data are constant during the optimisation; only batch_allocation changes
+  covariate_data <- prepare_covariates(current_arrangement, blocking_variable)
+
+  initial_value <- sa_objective(current_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
   current_value <- initial_value
 
   # Enhanced optimisation data tracking for experimental version
@@ -972,7 +972,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
 
   n_batches <- length(levels(current_arrangement$batch_allocation))
 
-  # Step 3: Simulated annealing
+  # Step 2: Simulated annealing
   for (iteration in 1:iterations) {
     # Store current values, to show progress over time
     optimisation_data$iteration[iteration] <- iteration
@@ -1157,7 +1157,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
     }
 
     # Calculate the neighbor's value
-    neighbor_value <- objective(neighbor_arrangement, blocking_variable = blocking_variable)
+    neighbor_value <- sa_objective(neighbor_arrangement$batch_allocation, covariate_data, balance_type, balance_metric)
 
     # Calculate the difference in values
     delta_value <- neighbor_value - current_value
