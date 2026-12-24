@@ -137,56 +137,59 @@ pad_samples <- function(data, batch_size) {
 
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
-test_covariates = function(layout, blocking_variable = "block_id"){
-  test_results <- data.frame(covariate = character(), p_value = numeric())
+# Identify the covariates to test and the real (non-padding) samples to test them on.
+# Covariates are returned sorted (C locale) within each type, and factor covariates are recoded to the union of all
+# factor covariate levels in column order, matching the previous pivot_longer() + group_by() implementation so that
+# results (including the random stream consumed by fisher.test(simulate.p.value = TRUE)) are unchanged
+prepare_covariates <- function(layout, blocking_variable) {
+  excluded_vars <- c("batch_allocation", blocking_variable)
 
-  # test for differences in continuous covariates between batches
   continuous_vars <- names(layout)[sapply(layout, is.numeric)]
-  continuous_vars <- continuous_vars[!continuous_vars %in% c("batch_allocation", blocking_variable)]
+  continuous_vars <- continuous_vars[!continuous_vars %in% excluded_vars]
 
-  if(length(continuous_vars) > 0) {
-    test_results_continuous <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(continuous_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(p_value = kruskal.test(value ~ batch)$p.value)
-
-    test_results <- dplyr::bind_rows(test_results, test_results_continuous)
-  }
-
-  # test for differences in categorical covariates between batches
   factor_vars <- names(layout)[sapply(layout, is.factor)]
-  factor_vars <- factor_vars[!factor_vars %in% c("batch_allocation", blocking_variable)]
+  factor_vars <- factor_vars[!factor_vars %in% excluded_vars]
+  factor_levels <- Reduce(union, lapply(layout[factor_vars], levels), character())
 
-  if(length(factor_vars) > 0) {
-    test_results_factor <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(factor_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(p_value = {
-        contingency_table <- table(droplevels(value), batch)
-        if (sum(rowSums(contingency_table) == 0) > 0) {
-          NA
-        } else {
-          stats::fisher.test(contingency_table, simulate.p.value = TRUE)$p.value
-        }
-      })
+  real_samples <- layout[!grepl("padding", layout$sample_id), ]
+  real_samples[factor_vars] <- lapply(real_samples[factor_vars], function(values) {
+    # NA is kept as a category only for factors with an explicit NA level (addNA())
+    droplevels(factor(as.character(values), levels = factor_levels,
+                      exclude = if (anyNA(levels(values))) NULL else NA))
+  })
 
-    test_results <- dplyr::bind_rows(test_results, test_results_factor)
-  }
+  list(real_samples = real_samples,
+       continuous_vars = sort(continuous_vars, method = "radix"),
+       factor_vars = sort(factor_vars, method = "radix"))
+}
 
-  # Calculate effect sizes for all covariates
-  effect_results <- calculate_effect_sizes(layout, blocking_variable = blocking_variable)
+## ---------------------------------------------------------------------------------------------------------------------------------
+# P-values for differences in each covariate between batches (Kruskal-Wallis for continuous, Fisher's exact for factors)
+calculate_p_values <- function(layout, blocking_variable = "block_id") {
+  covariate_data <- prepare_covariates(layout, blocking_variable)
+  batch <- covariate_data$real_samples$batch_allocation
 
-  # Combine p-values and effect sizes
-  combined_results <- test_results %>%
-    dplyr::left_join(effect_results, by = "covariate")
+  continuous_p_values <- vapply(covariate_data$continuous_vars, function(covariate) {
+    kruskal.test(covariate_data$real_samples[[covariate]], batch)$p.value
+  }, numeric(1))
 
-  return(combined_results)
+  factor_p_values <- vapply(covariate_data$factor_vars, function(covariate) {
+    contingency_table <- table(covariate_data$real_samples[[covariate]], batch)
+    if (sum(rowSums(contingency_table) == 0) > 0) {
+      NA_real_
+    } else {
+      stats::fisher.test(contingency_table, simulate.p.value = TRUE)$p.value
+    }
+  }, numeric(1))
+
+  data.frame(covariate = c(covariate_data$continuous_vars, covariate_data$factor_vars),
+             p_value = unname(c(continuous_p_values, factor_p_values)))
+}
+
+## ---------------------------------------------------------------------------------------------------------------------------------
+test_covariates = function(layout, blocking_variable = "block_id"){
+  calculate_p_values(layout, blocking_variable = blocking_variable) %>%
+    dplyr::left_join(calculate_effect_sizes(layout, blocking_variable = blocking_variable), by = "covariate")
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -211,78 +214,56 @@ test_covariates = function(layout, blocking_variable = "block_id"){
 #'
 #' @keywords internal
 calculate_effect_sizes <- function(layout, blocking_variable = "block_id") {
-  effect_results <- data.frame(covariate = character(), effect_size = numeric())
+  covariate_data <- prepare_covariates(layout, blocking_variable)
+  batch <- covariate_data$real_samples$batch_allocation
 
   # Continuous covariates - use eta (sqrt of eta-squared from ANOVA)
-  continuous_vars <- names(layout)[sapply(layout, is.numeric)]
-  continuous_vars <- continuous_vars[!continuous_vars %in% c("batch_allocation", blocking_variable)]
-
-  if(length(continuous_vars) > 0) {
-    effect_results_continuous <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(continuous_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(effect_size = {
-        # Remove NA values for this covariate
-        valid_data <- !is.na(value)
-        if (sum(valid_data) < 3) {
-          NA  # Not enough data
-        } else {
-          # Calculate eta-squared (proportion of variance explained by batch)
-          ss_total <- sum((value[valid_data] - mean(value[valid_data]))^2)
-          if (ss_total == 0) {
-            0  # Constant covariate - no association possible
-          } else {
-            fit <- stats::aov(value[valid_data] ~ batch[valid_data])
-            ss_between <- stats::anova(fit)[1, "Sum Sq"]
-            eta_squared <- ss_between / ss_total
-            sqrt(eta_squared)  # Return eta (not eta-squared) to match correlation scale
-          }
-        }
-      })
-
-    effect_results <- dplyr::bind_rows(effect_results, effect_results_continuous)
-  }
+  continuous_effect_sizes <- vapply(covariate_data$continuous_vars, function(covariate) {
+    value <- covariate_data$real_samples[[covariate]]
+    # Remove NA values for this covariate
+    valid_data <- !is.na(value)
+    if (sum(valid_data) < 3) {
+      NA_real_  # Not enough data
+    } else {
+      # Calculate eta-squared (proportion of variance explained by batch). Integer covariates are converted to double,
+      # as mean() sums integers differently and pivot_longer() previously stacked them with double covariates
+      valid_values <- as.double(value[valid_data])
+      ss_total <- sum((valid_values - mean(valid_values))^2)
+      if (ss_total == 0) {
+        0  # Constant covariate - no association possible
+      } else {
+        fit <- stats::aov(valid_values ~ batch[valid_data])
+        ss_between <- stats::anova(fit)[1, "Sum Sq"]
+        sqrt(ss_between / ss_total)  # Return eta (not eta-squared) to match correlation scale
+      }
+    }
+  }, numeric(1))
 
   # Categorical covariates - use Cramér's V (with corrected formula)
-  factor_vars <- names(layout)[sapply(layout, is.factor)]
-  factor_vars <- factor_vars[!factor_vars %in% c("batch_allocation", blocking_variable)]
+  factor_effect_sizes <- vapply(covariate_data$factor_vars, function(covariate) {
+    contingency_table <- table(covariate_data$real_samples[[covariate]], batch)
+    if (sum(rowSums(contingency_table) == 0) > 0) {
+      NA_real_  # Empty cells in contingency table
+    } else {
+      # Calculate Cramér's V with CORRECTED formula
+      # V = sqrt(χ² / (n × (min(k,r) - 1)))
+      # NOT the buggy Omixer formula: sqrt(χ² / (n × min(k,r) - 1))
+      k <- nrow(contingency_table)
+      r <- ncol(contingency_table)
+      if (min(k, r) <= 1) {
+        0  # Single-level factor - no association possible
+      } else {
+        # We only use the chi-squared statistic, not the p-value, so warnings about the p-value approximation can be
+        # safely suppressed
+        chi_stat <- suppressWarnings(stats::chisq.test(contingency_table, correct = FALSE))$statistic
+        n <- sum(contingency_table)
+        sqrt(chi_stat / (n * (min(k, r) - 1)))
+      }
+    }
+  }, numeric(1))
 
-  if(length(factor_vars) > 0) {
-    effect_results_factor <- layout %>%
-      dplyr::filter(!grepl("padding", sample_id)) %>%
-      dplyr::mutate(batch = batch_allocation) %>%
-      dplyr::select(-sample_id) %>%
-      tidyr::pivot_longer(cols = any_of(factor_vars), names_to = "covariate", values_to = "value") %>%
-      dplyr::group_by(covariate) %>%
-      dplyr::summarise(effect_size = suppressWarnings({
-        contingency_table <- table(droplevels(value), batch)
-        if (sum(rowSums(contingency_table) == 0) > 0) {
-          NA  # Empty cells in contingency table
-        } else {
-          # Calculate Cramér's V with CORRECTED formula
-          # V = sqrt(χ² / (n × (min(k,r) - 1)))
-          # NOT the buggy Omixer formula: sqrt(χ² / (n × min(k,r) - 1))
-          # Note: We only use the chi-squared statistic, not the p-value,
-          # so warnings about p-value approximation can be safely suppressed
-          k <- nrow(contingency_table)
-          r <- ncol(contingency_table)
-          if (min(k, r) <= 1) {
-            0  # Single-level factor - no association possible
-          } else {
-            chi_stat <- stats::chisq.test(contingency_table, correct = FALSE)$statistic
-            n <- sum(contingency_table)
-            sqrt(chi_stat / (n * (min(k, r) - 1)))
-          }
-        }
-      }))
-
-    effect_results <- dplyr::bind_rows(effect_results, effect_results_factor)
-  }
-
-  return(effect_results)
+  data.frame(covariate = c(covariate_data$continuous_vars, covariate_data$factor_vars),
+             effect_size = unname(c(continuous_effect_sizes, factor_effect_sizes)))
 }
 
 ## ---------------------------------------------------------------------------------------------------------------------------------
@@ -639,7 +620,7 @@ simulate_annealing <- function(data,
                                                balance_metric = balance_metric,
                                                balance_type = balance_type)
     } else {
-      metrics <- test_covariates(layout_inc_data, blocking_variable = blocking_variable)
+      metrics <- calculate_p_values(layout_inc_data, blocking_variable = blocking_variable)
       balance_score <- calculate_balance_score(p_values = metrics$p_value,
                                                balance_metric = balance_metric,
                                                balance_type = balance_type)
@@ -943,7 +924,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
                                                balance_metric = balance_metric,
                                                balance_type = balance_type)
     } else {
-      metrics <- test_covariates(layout_inc_data, blocking_variable = blocking_variable)
+      metrics <- calculate_p_values(layout_inc_data, blocking_variable = blocking_variable)
       balance_score <- calculate_balance_score(p_values = metrics$p_value,
                                                balance_metric = balance_metric,
                                                balance_type = balance_type)
