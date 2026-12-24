@@ -1165,7 +1165,7 @@ simulate_annealing_for_unequal_block_size <- function(data,
 #' @param data A `data.frame` containing the dataset to be processed.
 #' @param id_column A string specifying the column name in `data` that contains the sample IDs. The default is "sample_id".
 #' @param method A string specifying the allocation method to be used. Valid options are "random", "best_random", and "simulated_annealing". The default is "simulated_annealing".
-#' @param covariates A character vector listing the names of the covariate columns in `data` that should be considered during allocation.
+#' @param covariates A character vector listing the names of the covariate columns in `data` that should be considered during allocation. Numeric (double or integer) columns are treated as continuous; factor and logical columns are treated as categorical, including ordered factors, whose level order is ignored. Columns of other types, such as character, are not used in the balance calculation. See Details.
 #' @param blocking_variable An optional string specifying the name of the column to be used as a blocking variable. If not provided or `NA`, blocking is not applied.
 #' @param batch_size An integer specifying the size of each batch.
 #' @param iterations An integer specifying the number of iterations to run for the "best_random" or "simulated_annealing" methods. The default is 1000.
@@ -1210,6 +1210,27 @@ simulate_annealing_for_unequal_block_size <- function(data,
 #'
 #' @details
 #' The function first checks the validity of the specified method and parameters, then preprocesses the data according to the specified covariates and blocking variable. It applies the specified allocation method to assign samples to batches, aiming to balance the distribution of covariates and, if applicable, blocking levels across batches.
+#'
+#' \strong{Covariate types.} Each covariate is treated according to its column type:
+#' \itemize{
+#'   \item Numeric (double or integer): continuous. Balance is measured with the
+#'         Kruskal-Wallis test (\code{balance_type = "p_value"}) or eta
+#'         (\code{balance_type = "effect_size"}).
+#'   \item Factor or logical: categorical. Balance is measured with Fisher's exact
+#'         test or Cramer's V. Logical columns are converted to factors.
+#'   \item Ordered factor: categorical, exactly as an unordered factor. The order of
+#'         the levels is ignored, so balance reflects any difference in the
+#'         distribution of levels between batches, not specifically a shift towards
+#'         higher or lower levels. Converting an ordered factor to integer codes
+#'         (e.g. \code{as.integer(x)}) makes it a continuous covariate instead: the
+#'         Kruskal-Wallis test uses only the order of the codes, while eta treats
+#'         the levels as equally spaced.
+#'   \item Other types, such as character: not used in the balance calculation.
+#'         Converting them to factors makes them categorical covariates.
+#' }
+#' Missing values (\code{NA}) are excluded from the calculation for each covariate.
+#' For a factor with an explicit \code{NA} level (e.g. created with
+#' \code{addNA()}), \code{NA} is instead treated as a category.
 #'
 #' @examples
 #' # Allocate samples using simulated annealing without blocking
@@ -1366,11 +1387,10 @@ allocate_samples <- function(data,
 
   # print a summary of the provided data, to facilitate the user checking they have specified everything as expected
   for (covariate in covariates) {
-    covariate_class <- class(data[[covariate]])
-
-    if (covariate_class == "numeric" || covariate_class == "integer") {
+    # is.numeric() and is.factor() rather than class(), which has length 2 for ordered factors
+    if (is.numeric(data[[covariate]])) {
       cat("Covariate:", covariate, "- continuous\n")
-    } else if (covariate_class == "factor") {
+    } else if (is.factor(data[[covariate]])) {
       cat("Covariate:", covariate, "- categorical\n")
     }
   }
